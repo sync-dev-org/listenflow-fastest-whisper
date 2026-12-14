@@ -1,0 +1,325 @@
+# listenflow-fastest-whisper
+
+
+`listenflow-fastest-whisper` is the standalone distribution for
+`listenflow.fastest_whisper`. Its current fp32 path builds the Whisper large-v3
+encoder and decoder directly from a Hugging Face checkpoint with a C++ TensorRT
+network definition. It does not load ONNX or distribute an engine or weights.
+`FastestWhisperEngine` implements the listenflow stream contract and persists its
+TensorRT engines through tensoracle. It transcribes all 100 language codes
+supported by Whisper large-v3.
+
+## Install
+
+Requires Python 3.12 or 3.13 and Linux x86_64, including WSL2. The supported
+NVIDIA GPU compute capabilities are sm86, sm89, and sm120. The host supplies an
+NVIDIA driver compatible with CUDA 13 and TensorRT **11.2.1.2 or newer in the
+11.x series** (`libnvinfer.so.11`), the SDK version used for this build.
+An installed CUDA Toolkit is not required; CUDA runtime is linked statically.
+
+On Ubuntu or Debian, register the NVIDIA CUDA network apt repository for your
+OS using the [NVIDIA installation instructions](https://docs.nvidia.com/deeplearning/tensorrt/latest/installing-tensorrt/install-debian.html#installation-steps).
+Complete the repository/keyring setup and omit the CUDA Toolkit installation.
+Install the runtime libraries, including the matching builder resources:
+
+```console
+sudo apt-get update
+sudo apt-get install tensorrt-libs
+dpkg-query -W libnvinfer11
+pip install listenflow-fastest-whisper
+```
+
+The package installs listenflow core (`listenflow>=0.24.0`) and tensoracle
+(`tensoracle>=2.9.3`) from PyPI. Each declaration uses the version this release
+was verified and built with as its lower bound, without an upper bound or exact
+pin. If an upstream minor release breaks compatibility, its error signals that
+this package needs an update. The native inference library reads the shared
+library supplied by the tensoracle wheel. TensorRT is supplied by the host's
+loader; the wheel contains no TensorRT libraries or TensorRT RUNPATH.
+
+The wheel contains the inference C ABI library, its nanobind extension, and the
+fc1 plugin with sm86, sm89, and sm120 cubins. Runtime installation needs no C++
+headers, Triton, or producer tools.
+
+## Use the engine
+
+Import this module explicitly with `import listenflow.fastest_whisper` or
+`from listenflow.fastest_whisper import FastestWhisperEngine`. It is absent from
+listenflow core's module table, so `import listenflow` alone followed by
+`listenflow.fastest_whisper` attribute access raises `AttributeError`.
+
+Provision a local Hugging Face large-v3 checkpoint directory and pass its absolute
+path through `OfflineModelDirectorySource`. The checkpoint directory contains
+`config.json`, `tokenizer.json`, and either `model.safetensors` or the fp32
+safetensors shards and `model.safetensors.index.fp32.json`. The implementation
+reads layer counts, widths, mel bins, positions, and vocabulary size from
+`config.json`. When indexed fp32 shards are present, it uses them in preference to
+`model.safetensors`.
+
+```python
+from collections.abc import AsyncIterator
+from contextlib import aclosing
+
+from listenflow import Final, OfflineModelDirectorySource
+from listenflow.fastest_whisper import FastestWhisperEngine
+
+
+async def transcribe(
+    checkpoint_directory: str,
+    pcm_chunks: AsyncIterator[bytes],
+) -> None:
+    engine = FastestWhisperEngine(
+        model_source=OfflineModelDirectorySource(directory_path=checkpoint_directory),
+        precision="fp16",
+        device=0,
+        language="en",
+    )
+    async with engine:
+        async with aclosing(engine.stream(pcm_chunks)) as events:
+            async for event in events:
+                if isinstance(event, Final):
+                    print(event.utterance_id, event.ts_offset_s, event.text)
+```
+
+The caller supplies 16 kHz mono PCM chunks in the selected input format. The
+[engine contract](#engine-contract) describes preparation, closure, language,
+errors, and TensorRT engine reuse.
+
+## Engine contract
+
+`FastestWhisperEngine` is the listenflow-facing entry point. Construct it with an
+`OfflineModelDirectorySource`, a required precision (`fp32`, `fp16`, or `fp8`), a required
+CUDA device number, and a required language argument: a large-v3 language code
+such as `en`, `ja`, or `yue`, a list such as `["ja", "en"]` to detect only among
+those languages, or `None` for automatic detection among all large-v3 languages.
+An optional `initial_prompt` supplies text hints for recognition. It accepts 16 kHz mono
+PCM in s16le by default or little-endian f32 when `input_format=EngineInputFormat.PCM_F32`.
+`boundary_settings` defaults to `UtteranceBoundarySettings()`. The async
+`prepare()` checks CUDA, TensorRT, the device number, and GPU generation, loads or
+builds the mel, encoder, and decoder TensorRT engines, and runs a trial inference.
+FP8 requires sm89 or sm120; selecting it on sm86 raises an environment error
+that offers fp32 and fp16. Its linear inputs and weights use E4M3 Q/DQ, while
+KV cache, logits and surrounding operations retain fp16 types. The package
+includes activation scales calibrated on the official large-v3 weights with
+English speech and multilingual FLEURS validation speech; preparation does not
+run calibration. See
+[accuracy by language](#accuracy-by-language) for measured precision differences.
+Weight variants are accepted, but their accuracy with these scales has not been
+established.
+Changes to these scales or the FP8 graph invalidate saved FP8 engines automatically.
+Call it before reading
+`stream()`, or use `async with engine` to prepare and release the model automatically.
+`stream()` yields listenflow transcript events. `health()` reports `state`, `busy`,
+`last_progress_monotonic_s`, stream counters, and hint application. One instance
+runs on one event loop and accepts one active stream at a time.
+
+The constructor accepts these decoding keyword arguments:
+
+| Argument | Default | Effect |
+| --- | --- | --- |
+| `beam_size` | `1` | Candidate beam width at temperature zero; 1 uses greedy decoding. |
+| `temperature` | `(0.0, 0.2, 0.4, 0.6, 0.8, 1.0)` | A single temperature or a sequence tried in order when quality checks fail. |
+| `best_of` | `5` | Number of sampled candidates at positive temperatures. |
+| `compression_ratio_threshold` | `2.4` | Retry when text exceeds this compression ratio; `None` disables this check. |
+| `logprob_threshold` | `-1.0` | Retry below this average log probability; `None` disables this check. |
+| `no_speech_threshold` | `0.6` | End retries for probable silence with low log probability and skip silent long-form windows; `None` disables this check. |
+
+For example, `beam_size=2, temperature=(0.0, 0.4), best_of=3` first uses a beam
+of two candidates, then samples three candidates at temperature 0.4 if quality
+checks fail. `temperature=0.0` selects one attempt without retries. Beam width
+and `best_of` must be positive integers, excluding bool. Temperatures must be
+finite nonnegative numbers, excluding bool; a temperature sequence must be
+nonempty. Use a numeric sequence such as a list or tuple; text, bytes, dict,
+set, and generator values are rejected. Thresholds accept finite numbers,
+excluding bool, or `None`.
+Invalid decoding settings raise `ConfigurationError` during construction,
+before `prepare()` or GPU access. The engine copies the temperature sequence
+at construction and uses the selected settings for every utterance and stream,
+including all three precisions, long utterances, and recognition with `initial_prompt`.
+
+The engine constructor also accepts these phrase and repetition rejection settings:
+
+| Argument | Default | Effect |
+| --- | --- | --- |
+| `reject_phrases` | `[]` | A list of strings identifying phrases to reject during decoding. |
+| `reject_repetition` | `False` | Reject consecutive repetitions of the same token sequence at the generated tail. |
+| `on_rejected_exhausted` | `"pass"` | Emit the last rejected attempt's text after retries are exhausted; `"drop"` suppresses that window's text instead. Silence is handled before either choice. |
+| `phrase_hit_no_speech` | `True` | Treat a phrase-rejected window as silence when its no-speech probability exceeds `no_speech_threshold`, without requiring low average log probability. |
+
+The engine copies the phrase list at construction and uses these settings for
+every utterance and stream; callers do not change them per recognition call.
+With `reject_phrases=[]` and `reject_repetition=False`, rejection is disabled and
+the engine preserves its existing output selection.
+
+Phrase matching normalizes both text and phrases by lowercasing, removing Unicode
+punctuation, collapsing consecutive whitespace to one space, and trimming surrounding
+whitespace. A match must start and end at word boundaries. Word characters are
+letters, numbers, underscores, and Unicode combining marks; other characters and
+the ends of the text form boundaries. During generation, a phrase matches only
+after its following boundary is confirmed. For example, `DON’T forget to subscribe`
+matches `don't forget to subscribe`; `foo,bar` becomes `foobar`, and `go` does not
+match `going`. The engine does not segment text into words for languages that do
+not use spaces between words.
+
+Invalid rejection settings raise `ConfigurationError` during construction, before
+`prepare()` or GPU access: `reject_phrases` must be a list of strings, each phrase
+must remain nonempty after normalization, `reject_repetition` and
+`phrase_hit_no_speech` must be booleans, and `on_rejected_exhausted` must be
+`"pass"` or `"drop"`.
+
+Each candidate stops generating when a phrase or repetition match is confirmed,
+but remains in the existing candidate ranking. If the selected candidate is
+rejected, the engine first applies the silence rules to that window, then retries
+at the next temperature if the window is not silent. This also applies with
+`beam_size` greater than one. The temperature sequence determines the retry count;
+there is no separate limit. After the last rejected, nonsilent attempt, the engine
+uses `on_rejected_exhausted`. If the last attempt fails only the compression-ratio
+or average-log-probability check, the engine retains the official implementation's
+behavior regardless of this setting. With `phrase_hit_no_speech=False` or
+`no_speech_threshold=None`, the engine uses the standard silence rule. An empty
+phrase list makes `phrase_hit_no_speech` have no effect on output.
+
+Call `await engine.aclose()` when finished to return its TensorRT execution contexts,
+CUDA graphs, streams, engines, and runtimes. When stopping a stream early, close the returned
+iterator explicitly with `await stream.aclose()` or `contextlib.aclosing`. Caller
+cancellation, iterator closure, and engine closure stop decoding before the next
+token and wait for the current native operation to finish.
+
+`capabilities.languages` is a `frozenset` of all 100 large-v3 language codes and
+`capabilities.auto_language` is `True`. Language codes are case-sensitive;
+unrecognized codes raise `UnsupportedLanguageError`, a `ConfigurationError`,
+during construction, including an unrecognized code anywhere in a language list.
+An empty language list, non-string list items, and language values other than
+a string, list, or `None` raise listenflow's `ConfigurationError` before `prepare()`.
+Other invalid settings also raise `ConfigurationError` before recognition.
+Environment or model-load failures raise `EnvironmentUnavailableError`; native
+recognition failures raise `InferenceError`.
+Mapped failures preserve their original exception in `__cause__`.
+
+Before the cached decoder and GPU feature changes, loading large-v3 took the
+following times on an NVIDIA RTX PRO 4000 Blackwell
+(sm120, 24 GB), driver 616.92, TensorRT 11.3.0.99, Python 3.13.15, and Linux x86_64
+under WSL2. These are single measurements of `await engine.prepare()`, including
+trial inference, with the Hugging Face checkpoint revision listed below. Each
+precision used a separate cache; the saved-engine measurement reused the files
+created by its first preparation.
+
+| Precision | No saved TensorRT engines (build and warmup) | Saved engines (load and warmup) |
+| --- | --- | --- |
+| fp16 | about 60 seconds | about 5 seconds |
+| fp32 | about 68 seconds | about 12 seconds |
+
+Loading time depends on the checkpoint storage, host, GPU, and TensorRT version.
+
+With an explicit language code, the model transcribes in that language without
+language detection. A one-element list, such as `["ja"]`, behaves the same as
+passing that code as a string. With two or more codes, such as `language=["ja", "en"]`,
+the model detects each closed utterance's language only among the listed codes
+and transcribes in the chosen language. With `language=None`, it detects the language
+of each closed utterance and transcribes in the detected language, including non-English languages.
+An utterance longer than 30 seconds uses timestamp windowing and yields one
+`Final` per text segment. Language detection runs for each window of a long
+utterance, using the listed candidates when supplied.
+
+tensoracle stores the mel, encoder, and decoder under `$XDG_CACHE_HOME/tensoracle/`, or
+`~/.cache/tensoracle/` when `XDG_CACHE_HOME` is unset. The constructor has no cache
+path argument. When a saved engine is corrupt or its build conditions no longer
+match, `prepare()` automatically rebuilds that engine and continues. There is no
+caller setting for rebuilding engines. If rebuilding fails or the rebuilt engine
+cannot be opened, `prepare()` raises `EnvironmentUnavailableError` and preserves the
+underlying error in `__cause__`.
+
+### Rejected-window records
+
+An exhausted rejected window produces one record in listenflow's `Final.metadata`.
+A phrase-rejected window that is treated as silence also produces a record.
+Each record is a tuple of `(key, value)` pairs; `dict(record)` provides named
+access to its values.
+
+| Key | Value | Meaning |
+| --- | --- | --- |
+| `type` | `"rejection"` | Identifies a rejected-window record from this engine. |
+| `outcome` | `"passed"`, `"dropped"`, or `"no_speech"` | `"passed"`: rejected text was emitted. `"dropped"`: its output was suppressed after exhausting retries. `"no_speech"`: the phrase-rejected window was treated as silence. |
+| `reason` | `"phrase"` or `"repetition"` | The reason the selected attempt was rejected. |
+| `phrase` | `str` or `None` | The matching phrase exactly as supplied in `reject_phrases`, preserving its case and punctuation; `None` for repetition. |
+| `text` | `str` | The last rejected attempt's text when generation stopped, retained even when its output is dropped or treated as silence. |
+| `temperature` | `float` | The last rejected attempt's decoding temperature. |
+| `window` | `int` | The window's zero-based index within its utterance. |
+| `window_start_s`, `window_end_s` | `float` | The window's start and end in seconds from the utterance's start. |
+
+`Final.utterance_id` identifies the utterance. Records follow window order.
+When a rejected window produces text segments, only its first text `Final`
+carries the record; passing a rejected window adds no `Final` events. A window
+that produces no visible text, including dropped, silent, and whitespace-only
+results, instead produces one `Final(text="", metadata=...)`. Its `ts_offset_s`
+is the utterance's start plus `window_start_s`. Both listenflow's `transcribe()`
+and `transcribe_utterance()` preserve these results; inspect `final.text` before
+displaying recognized words.
+
+A rejected attempt followed by a successful retry produces no record. A
+repetition-rejected window treated as silence also produces no record. Windows
+without text or a record produce no `Final`. With rejection disabled, all
+`Final.metadata` values are `()` and transcript text and event counts retain their
+existing behavior.
+
+## Accuracy by language
+
+The following measurements use the FLEURS test split at dataset revision
+`70bb2e84b976b7e960aa89f1c648e09c59f894dd` and `openai/whisper-large-v3` at
+checkpoint revision `06f233fe06e710322aca913c1bc4249a0d71fce1`, on an NVIDIA
+RTX PRO 4000 Blackwell (sm120, 24 GB). All 6,085 test utterances across these
+nine languages were decoded at each precision with an explicit language, no
+initial prompt, the default decoding settings, and a fixed seed per utterance.
+
+Runs kept the default temperature retry sequence. Each comparison below selects
+the utterances for which both fp32 and the compared precision used only
+temperature 0, across all windows. Each precision comparison has its own matched
+subset, so its utterance count and fp32 baseline can differ from the other table.
+Utterances with higher-temperature attempts are recorded separately because
+sampling introduces variation.
+
+Rates are percentages of total edit errors divided by total reference units.
+CER counts characters; WER counts words. Text uses the official Whisper
+`EnglishTextNormalizer` for English and `BasicTextNormalizer` for the other
+languages; CER also removes whitespace after normalization. Deltas are percentage
+points relative to fp32 on the same subset, calculated before rounding.
+
+### fp16 compared with fp32
+
+| Language | Unit | Utterances | fp32 | fp16 | Delta (points) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| English (`en`) | WER | 647 | 4.032% | 4.046% | +0.014 |
+| Japanese (`ja`) | CER | 649 | 4.579% | 4.579% | +0.000 |
+| Chinese (`zh`) | CER | 945 | 8.004% | 7.996% | -0.008 |
+| Cantonese (`yue`) | CER | 811 | 21.007% | 21.027% | +0.021 |
+| Korean (`ko`) | CER | 382 | 4.904% | 4.904% | +0.000 |
+| Russian (`ru`) | WER | 775 | 4.979% | 4.979% | +0.000 |
+| Arabic (`ar`) | WER | 427 | 14.590% | 14.603% | +0.012 |
+| Hindi (`hi`) | WER | 398 | 17.275% | 17.304% | +0.029 |
+| Thai (`th`) | CER | 964 | 8.106% | 8.085% | -0.020 |
+
+Each language stays within the fp16 limit of fp32 plus 0.05 percentage points
+on these matched subsets.
+
+### fp8 compared with fp32
+
+| Language | Unit | Utterances | fp32 | fp8 | Delta (points) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| English (`en`) | WER | 647 | 4.032% | 4.115% | +0.082 |
+| Japanese (`ja`) | CER | 649 | 4.579% | 4.499% | -0.080 |
+| Chinese (`zh`) | CER | 945 | 8.004% | 7.920% | -0.084 |
+| Cantonese (`yue`) | CER | 807 | 21.035% | 21.255% | +0.221 |
+| Korean (`ko`) | CER | 382 | 4.904% | 4.610% | -0.294 |
+| Russian (`ru`) | WER | 775 | 4.979% | 4.986% | +0.007 |
+| Arabic (`ar`) | WER | 427 | 14.590% | 14.676% | +0.085 |
+| Hindi (`hi`) | WER | 400 | 17.475% | 17.212% | -0.264 |
+| Thai (`th`) | CER | 957 | 8.099% | 8.151% | +0.052 |
+
+FP8 rates are reported without a pass/fail threshold. The shipped activation
+scales were calibrated on English speech and on FLEURS validation speech in the
+nine languages above; the test split measured here was not used for calibration.
+FP8 stays within 0.3 percentage points of fp32 for every listed language.
+
+## Versioning
+
+Release versions come from exact `vX.Y.Z` tags and are published on PyPI.
