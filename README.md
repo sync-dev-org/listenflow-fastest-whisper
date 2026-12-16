@@ -30,16 +30,17 @@ pip install listenflow-fastest-whisper
 ```
 
 The package installs listenflow core (`listenflow>=0.24.0`) and tensoracle
-(`tensoracle>=2.9.3`) from PyPI. Each declaration uses the version this release
+(`tensoracle>=3.1.0`) from PyPI. Each declaration uses the version this release
 was verified and built with as its lower bound, without an upper bound or exact
 pin. If an upstream minor release breaks compatibility, its error signals that
-this package needs an update. The native inference library reads the shared
-library supplied by the tensoracle wheel. TensorRT is supplied by the host's
-loader; the wheel contains no TensorRT libraries or TensorRT RUNPATH.
+this package needs an update. The native inference library loads the common and
+TensorRT adapter shared libraries from the tensoracle wheel. The host loader
+supplies TensorRT.
 
-The wheel contains the inference C ABI library, its nanobind extension, and the
-fc1 plugin with sm86, sm89, and sm120 cubins. Runtime installation needs no C++
-headers, Triton, or producer tools.
+The wheel contains the inference C ABI library and its nanobind extension.
+The inference library embeds the fp16 decoder's fc1 plugin and its sm86, sm89,
+and sm120 cubins. Runtime installation needs no C++ headers, Triton, or producer
+tools.
 
 ## Use the engine
 
@@ -221,8 +222,9 @@ An utterance longer than 30 seconds uses timestamp windowing and yields one
 `Final` per text segment. Language detection runs for each window of a long
 utterance, using the listed candidates when supplied.
 
-tensoracle stores the mel, encoder, and decoder under `$XDG_CACHE_HOME/tensoracle/`, or
-`~/.cache/tensoracle/` when `XDG_CACHE_HOME` is unset. The constructor has no cache
+Tensoracle stores the mel, encoder, and decoder engines under
+`$XDG_CACHE_HOME/tensoracle/v3/`, or `~/.cache/tensoracle/v3/` when
+`XDG_CACHE_HOME` is unset. The constructor has no cache
 path argument. When a saved engine is corrupt or its build conditions no longer
 match, `prepare()` automatically rebuilds that engine and continues. There is no
 caller setting for rebuilding engines. If rebuilding fails or the rebuilt engine
