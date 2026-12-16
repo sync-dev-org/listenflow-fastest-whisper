@@ -90,7 +90,7 @@ errors, and TensorRT engine reuse.
 
 `FastestWhisperEngine` is the listenflow-facing entry point. Construct it with an
 `OfflineModelDirectorySource`, a required precision (`fp32`, `fp16`, or `fp8`), a required
-CUDA device number, and a required language argument: a large-v3 language code
+CUDA device number, and a required language argument: a supported language code
 such as `en`, `ja`, or `yue`, a list such as `["ja", "en"]` to detect only among
 those languages, or `None` for automatic detection among all large-v3 languages.
 An optional `initial_prompt` supplies text hints for recognition. It accepts 16 kHz mono
@@ -186,10 +186,16 @@ iterator explicitly with `await stream.aclose()` or `contextlib.aclosing`. Calle
 cancellation, iterator closure, and engine closure stop decoding before the next
 token and wait for the current native operation to finish.
 
-`capabilities.languages` is a `frozenset` of all 100 large-v3 language codes and
-`capabilities.auto_language` is `True`. Language codes are case-sensitive;
-unrecognized codes raise `UnsupportedLanguageError`, a `ConfigurationError`,
-during construction, including an unrecognized code anywhere in a language list.
+`capabilities.languages` is a `frozenset` of the 100 supported language codes, and
+`capabilities.auto_language` is `True`. Pass the lowercase language code by itself.
+Use ISO 639-1 codes where available and ISO 639-3 codes otherwise. Use `jv` for
+Javanese. Automatic detection uses the same codes.
+
+An unsupported language string raises `UnsupportedLanguageError`, a
+`ConfigurationError`, during construction. This applies to both a single code and
+each item in a language list. The error suggests the accepted code when it can
+identify a supported language, such as `en` for `English` or `jv` for `jw`.
+For an unknown language such as `xx`, the error lists the accepted codes.
 An empty language list, non-string list items, and language values other than
 a string, list, or `None` raise listenflow's `ConfigurationError` before `prepare()`.
 Other invalid settings also raise `ConfigurationError` before recognition.
