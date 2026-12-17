@@ -30,12 +30,11 @@ pip install listenflow-fastest-whisper
 ```
 
 The package installs listenflow core (`listenflow>=0.24.0`) and tensoracle
-(`tensoracle>=3.1.0`) from PyPI. Each declaration uses the version this release
-was verified and built with as its lower bound, without an upper bound or exact
-pin. If an upstream minor release breaks compatibility, its error signals that
-this package needs an update. The native inference library loads the common and
-TensorRT adapter shared libraries from the tensoracle wheel. The host loader
-supplies TensorRT.
+(`tensoracle>=3.2.1`) from PyPI. The tensoracle lower bound tracks the version
+used for the native build and GPU verification. If an upstream minor release
+breaks compatibility, its error signals that this package needs an update.
+The native inference library loads the common and TensorRT adapter shared
+libraries from the tensoracle wheel. The host loader supplies TensorRT.
 
 The wheel contains the inference C ABI library and its nanobind extension.
 The inference library embeds the fp16 decoder's fc1 plugin and its sm86, sm89,
@@ -237,10 +236,11 @@ caller setting for rebuilding engines. If rebuilding fails or the rebuilt engine
 cannot be opened, `prepare()` raises `EnvironmentUnavailableError` and preserves the
 underlying error in `__cause__`.
 
-### Rejected-window records
+### Rejection and no-speech records
 
-An exhausted rejected window produces one record in listenflow's `Final.metadata`.
-A phrase-rejected window that is treated as silence also produces a record.
+An exhausted rejected window produces a `"rejection"` record in listenflow's
+`Final.metadata`. A phrase-rejected window treated as silence carries this record
+alongside its `"no_speech"` record.
 Each record is a tuple of `(key, value)` pairs; `dict(record)` provides named
 access to its values.
 
@@ -255,20 +255,20 @@ access to its values.
 | `window` | `int` | The window's zero-based index within its utterance. |
 | `window_start_s`, `window_end_s` | `float` | The window's start and end in seconds from the utterance's start. |
 
-`Final.utterance_id` identifies the utterance. Records follow window order.
-When a rejected window produces text segments, only its first text `Final`
-carries the record; passing a rejected window adds no `Final` events. A window
-that produces no visible text, including dropped, silent, and whitespace-only
-results, instead produces one `Final(text="", metadata=...)`. Its `ts_offset_s`
-is the utterance's start plus `window_start_s`. Both listenflow's `transcribe()`
-and `transcribe_utterance()` preserve these results; inspect `final.text` before
-displaying recognized words.
+Each window skipped as silence carries one record with exactly four keys.
+`type` is `"no_speech"`. `window`, `window_start_s`, and `window_end_s` use the
+same coordinates as rejection records. This applies with or without phrase or
+repetition rejection enabled.
 
-A rejected attempt followed by a successful retry produces no record. A
-repetition-rejected window treated as silence also produces no record. Windows
-without text or a record produce no `Final`. With rejection disabled, all
-`Final.metadata` values are `()` and transcript text and event counts retain their
-existing behavior.
+`Final.utterance_id` identifies the utterance and records follow window order.
+A window with text segments attaches its rejection record to the first text
+`Final`. A window with records and no visible text emits one `Final` with empty
+text. Its `ts_offset_s` is the utterance's start plus `window_start_s`.
+Listenflow's `transcribe()` and `transcribe_utterance()` preserve these events.
+Inspect `final.text` before displaying recognized words.
+
+A rejected attempt followed by a successful retry produces no rejection record.
+A window without visible text or records produces no `Final`.
 
 ## Accuracy by language
 
