@@ -56,6 +56,12 @@ reads layer counts, widths, mel bins, positions, and vocabulary size from
 `config.json`. When indexed fp32 shards are present, it uses them in preference to
 `model.safetensors`.
 
+`listenflow.fastest_whisper.CHECKPOINT_FILES` names the files to place for a
+checkpoint whose weights are in one file: `("config.json", "model.safetensors",
+"tokenizer.json")`. An application that downloads the checkpoint can fetch exactly
+these files into one directory; choosing the source repository and revision stays
+with the application, and `prepare()` reports a missing file with its path.
+
 ```python
 from collections.abc import AsyncIterator
 from contextlib import aclosing
