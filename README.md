@@ -53,8 +53,9 @@ path through `OfflineModelDirectorySource`. The checkpoint directory contains
 `config.json`, `tokenizer.json`, and either `model.safetensors` or the fp32
 safetensors shards and `model.safetensors.index.fp32.json`. The implementation
 reads layer counts, widths, mel bins, positions, and vocabulary size from
-`config.json`. When indexed fp32 shards are present, it uses them in preference to
-`model.safetensors`.
+`config.json`. When every fp32 shard named by the index is present, it uses the
+shards in preference to `model.safetensors`. When a shard is absent, it ignores
+the index and uses `model.safetensors` if that file is present.
 
 `listenflow.fastest_whisper.CHECKPOINT_FILES` names the files to place for a
 checkpoint whose weights are in one file: `("config.json", "model.safetensors",
@@ -103,6 +104,8 @@ PCM in s16le by default or little-endian f32 when `input_format=EngineInputForma
 `boundary_settings` defaults to `UtteranceBoundarySettings()`. The async
 `prepare()` checks CUDA, TensorRT, the device number, and GPU generation, loads or
 builds the mel, encoder, and decoder TensorRT engines, and runs a trial inference.
+When no TensorRT runtime can be loaded, it raises `EnvironmentUnavailableError` with
+installation instructions and the supported version range.
 FP8 requires sm89 or sm120; selecting it on sm86 raises an environment error
 that offers fp32 and fp16. Its linear inputs and weights use E4M3 Q/DQ, while
 KV cache, logits and surrounding operations retain fp16 types. The package
@@ -183,7 +186,8 @@ uses `on_rejected_exhausted`. If the last attempt fails only the compression-rat
 or average-log-probability check, the engine retains the official implementation's
 behavior regardless of this setting. With `phrase_hit_no_speech=False` or
 `no_speech_threshold=None`, the engine uses the standard silence rule. An empty
-phrase list makes `phrase_hit_no_speech` have no effect on output.
+phrase list makes `phrase_hit_no_speech` have no effect on output. A window treated
+as silence by either rule leaves the context for the next window unchanged.
 
 Call `await engine.aclose()` when finished to return its TensorRT execution contexts,
 CUDA graphs, streams, engines, and runtimes. When stopping a stream early, close the returned
@@ -255,7 +259,7 @@ access to its values.
 | `type` | `"rejection"` | Identifies a rejected-window record from this engine. |
 | `outcome` | `"passed"`, `"dropped"`, or `"no_speech"` | `"passed"`: rejected text was emitted. `"dropped"`: its output was suppressed after exhausting retries. `"no_speech"`: the phrase-rejected window was treated as silence. |
 | `reason` | `"phrase"` or `"repetition"` | The reason the selected attempt was rejected. |
-| `phrase` | `str` or `None` | The matching phrase exactly as supplied in `reject_phrases`, preserving its case and punctuation; `None` for repetition. |
+| `phrase` | `str` or `None` | The matching phrase exactly as supplied in `reject_phrases`, preserving its case and punctuation; a `str` subclass such as a `StrEnum` member is returned as a plain `str`. `None` for repetition. |
 | `text` | `str` | The last rejected attempt's text when generation stopped, retained even when its output is dropped or treated as silence. |
 | `temperature` | `float` | The last rejected attempt's decoding temperature. |
 | `window` | `int` | The window's zero-based index within its utterance. |
