@@ -30,7 +30,7 @@ pip install listenflow-fastest-whisper
 ```
 
 The package installs listenflow core (`listenflow>=0.24.0`) and tensoracle
-(`tensoracle>=3.2.1`) from PyPI. The tensoracle lower bound tracks the version
+(`tensoracle>=3.3.2`) from PyPI. The tensoracle lower bound tracks the version
 used for the native build and GPU verification. If an upstream minor release
 breaks compatibility, its error signals that this package needs an update.
 The native inference library loads the common and TensorRT adapter shared
