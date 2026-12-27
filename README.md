@@ -11,11 +11,16 @@ supported by Whisper large-v3.
 
 ## Install
 
-Requires Python 3.12 or 3.13 and Linux x86_64, including WSL2. The supported
-NVIDIA GPU compute capabilities are sm86, sm89, and sm120. The host supplies an
-NVIDIA driver compatible with CUDA 13 and TensorRT **11.2.1.2 or newer in the
-11.x series** (`libnvinfer.so.11`), the SDK version used for this build.
-An installed CUDA Toolkit is not required; CUDA runtime is linked statically.
+Requires Python 3.12 or 3.13 on Linux x86_64 or native Windows x86_64. Under
+WSL2, follow the Linux instructions and use the Linux wheel. The supported
+NVIDIA GPU compute capabilities are sm86, sm89, and sm120.
+
+Both platforms require an NVIDIA driver compatible with CUDA 13 and TensorRT
+**11.2.1.2 or newer in the 11.x series**. The minimum matches the SDK version
+used for this build. The wheel links the CUDA runtime statically, so you can
+skip the CUDA Toolkit.
+
+### Linux (including WSL2)
 
 On Ubuntu or Debian, register the NVIDIA CUDA network apt repository for your
 OS using the [NVIDIA installation instructions](https://docs.nvidia.com/deeplearning/tensorrt/latest/installing-tensorrt/install-debian.html#installation-steps).
@@ -26,6 +31,28 @@ Install the runtime libraries, including the matching builder resources:
 sudo apt-get update
 sudo apt-get install tensorrt-libs
 dpkg-query -W libnvinfer11
+```
+
+Check that the version of `libnvinfer11` meets the minimum above.
+
+### Native Windows
+
+Install the latest [Microsoft Visual C++ v14 Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170)
+for x64. Download the [NVIDIA TensorRT ZIP for Windows x64](https://docs.nvidia.com/deeplearning/tensorrt/latest/installing-tensorrt/install-zip.html)
+for CUDA 13 and extract the entire archive. Keep `nvinfer_11.dll` and the
+matching `nvinfer_builder_resource*_11.dll` files together in the extracted
+`bin` directory. In PowerShell, add that directory to `PATH` before starting
+Python. Replace the path below with the full path to your `bin` directory:
+
+```powershell
+$env:PATH = "C:\TensorRT-11.2.1.2\bin;$env:PATH"
+```
+
+### Install the Python package
+
+On either platform, run the following in the same shell:
+
+```console
 pip install listenflow-fastest-whisper
 ```
 
@@ -34,7 +61,21 @@ The package installs listenflow core (`listenflow>=0.24.0`) and tensoracle
 used for the native build and GPU verification. If an upstream minor release
 breaks compatibility, its error signals that this package needs an update.
 The native inference library loads the common and TensorRT adapter shared
-libraries from the tensoracle wheel. The host loader supplies TensorRT.
+libraries from the tensoracle wheel. On Linux the host loader supplies
+`libnvinfer.so.11`.
+
+On Windows, the engine imports `tensoracle.tensorrt` before loading its native
+extension. Tensoracle first looks for `nvinfer_11.dll` in the default DLL search
+directories, including those registered with `os.add_dll_directory()`. If that
+load fails, it tries the standard Windows search, including `PATH`. Only if both
+loads fail does it try the optional `tensorrt_libs` package. Tensoracle then
+loads all matching builder resource DLLs from the selected runtime's directory.
+If it finds none there, the import fails without trying another runtime.
+To check the path and version of the selected runtime, run:
+
+```powershell
+python -c "import tensoracle.tensorrt as trt; print(trt.tensorrt_runtime())"
+```
 
 The wheel contains the inference C ABI library and its nanobind extension.
 The inference library embeds the fp16 decoder's fc1 plugin and its sm86, sm89,
@@ -212,20 +253,44 @@ Environment or model-load failures raise `EnvironmentUnavailableError`; native
 recognition failures raise `InferenceError`.
 Mapped failures preserve their original exception in `__cause__`.
 
-Before the cached decoder and GPU feature changes, loading large-v3 took the
-following times on an NVIDIA RTX PRO 4000 Blackwell
-(sm120, 24 GB), driver 616.92, TensorRT 11.3.0.99, Python 3.13.15, and Linux x86_64
-under WSL2. These are single measurements of `await engine.prepare()`, including
-trial inference, with the Hugging Face checkpoint revision listed below. Each
-precision used a separate cache; the saved-engine measurement reused the files
-created by its first preparation.
+`prepare()` captures CUDA graphs for all supported decoder history lengths.
+The first utterance and the first longer utterance can then reuse those graphs
+and finish in about the same time as later repetitions of the same audio.
+
+We timed `await engine.prepare()` for large-v3 on an NVIDIA RTX PRO 4000 Blackwell
+(sm120, 24 GB), driver 616.92, TensorRT 11.4.0, Python 3.13.15, and Linux x86_64
+under WSL2, using the checkpoint revision listed below. Each run started in a
+fresh process and included warmup. We measured each configuration once except
+for loading saved fp16 engines, where the table shows the range of three runs.
+These runs used `temperature=0.0`. The default temperature retries also load a
+sampling decoder; one run that loaded all saved fp16 engines took 21.0 seconds.
 
 | Precision | No saved TensorRT engines (build and warmup) | Saved engines (load and warmup) |
 | --- | --- | --- |
-| fp16 | about 60 seconds | about 5 seconds |
-| fp32 | about 68 seconds | about 12 seconds |
+| fp16 | 123.8 seconds | 8.3–14.6 seconds (three runs) |
+| fp8 | 122.5 seconds | 5.9 seconds |
+| fp32 | 136.7 seconds | 18.7 seconds |
 
 Loading time depends on the checkpoint storage, host, GPU, and TensorRT version.
+
+Building the engines also needs much more host memory than loading saved ones.
+On native Windows with an NVIDIA GeForce RTX 4090 (sm89), single runs that
+prepared large-v3 and transcribed speech with `temperature=0.0` reached these
+peaks of committed host memory:
+
+| Precision | No saved TensorRT engines | Saved engines |
+| --- | --- | --- |
+| fp16 | 12.2 GB | 8.1 GB |
+| fp8 | 10.6 GB | 5.5 GB |
+| fp32 | 21.2 GB | 15.4 GB |
+
+The default temperature retries need more. A separate fp32 run with the default
+settings built the sampling decoder, with the other engines already saved, and
+then transcribed speech. It reached 25.7 GB of committed host memory, and total
+memory use on the GPU reached 18.3 GB.
+
+If memory runs out during a build, free enough memory and prepare the engine
+again. An incomplete engine file is rebuilt automatically.
 
 With an explicit language code, the model transcribes in that language without
 language detection. A one-element list, such as `["ja"]`, behaves the same as
