@@ -2,25 +2,57 @@
 
 
 `listenflow-fastest-whisper` is the standalone distribution for
-`listenflow.fastest_whisper`. Its current fp32 path builds the Whisper large-v3
-encoder and decoder directly from a Hugging Face checkpoint with a C++ TensorRT
-network definition. It does not load ONNX or distribute an engine or weights.
-`FastestWhisperEngine` implements the listenflow stream contract and persists its
-TensorRT engines through tensoracle. It transcribes all 100 language codes
-supported by Whisper large-v3.
+`listenflow.fastest_whisper`. The engine builds Whisper large-v3 from a local
+Hugging Face checkpoint. It uses TensorRT on NVIDIA GPUs and OpenVINO on
+CPUs, Intel GPUs and Intel NPUs. The wheel includes both native backends.
+Supply the weights locally. The engine reads the checkpoint directly without
+an ONNX conversion and caches TensorRT engines through tensoracle.
+`FastestWhisperEngine` implements the listenflow
+stream contract and transcribes all 100 language codes supported by large-v3.
 
 ## Install
 
 Requires Python 3.12 or 3.13 on Linux x86_64 or native Windows x86_64. Under
-WSL2, follow the Linux instructions and use the Linux wheel. The supported
-NVIDIA GPU compute capabilities are sm86, sm89, and sm120.
+WSL2, follow the Linux instructions and use the Linux wheel. On native Windows,
+install the [Microsoft Visual C++ v14 Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170)
+for x64.
 
-Both platforms require an NVIDIA driver compatible with CUDA 13 and TensorRT
+### CPU, Intel GPU or Intel NPU
+
+Use the CPU on Linux or native Windows x86_64. Intel GPU and NPU inference
+requires native Windows x86_64. Install the OpenVINO extra for any of
+these devices:
+
+```console
+pip install "listenflow-fastest-whisper[openvino]"
+```
+
+The extra installs the OpenVINO runtime selected by `tensoracle[openvino]`.
+CPU inference needs no accelerator driver. On native Windows, install the
+Intel graphics driver for an Intel GPU or the Intel NPU driver for an NPU.
+These devices work independently of NVIDIA drivers and TensorRT. To use
+both backends in one environment, keep the extra and complete the NVIDIA
+setup below.
+
+For CPU transcription, set `device="cpu", precision="fp32"` in the
+[engine example](#use-the-engine). See [device selection](#choose-the-inference-device)
+for the supported operating systems, device indices and precisions.
+
+### NVIDIA GPU
+
+For NVIDIA inference alone, install the base package:
+
+```console
+pip install listenflow-fastest-whisper
+```
+
+The supported NVIDIA GPU targets are sm86, sm89 and sm120.
+For CUDA inference, both platforms require an NVIDIA driver compatible with CUDA 13 and TensorRT
 **11.2.1.2 or newer in the 11.x series**. The minimum matches the SDK version
 used for this build. The wheel links the CUDA runtime statically, so you can
 skip the CUDA Toolkit.
 
-### Linux (including WSL2)
+#### Linux (including WSL2)
 
 On Ubuntu or Debian, register the NVIDIA CUDA network apt repository for your
 OS using the [NVIDIA installation instructions](https://docs.nvidia.com/deeplearning/tensorrt/latest/installing-tensorrt/install-debian.html#installation-steps).
@@ -35,10 +67,9 @@ dpkg-query -W libnvinfer11
 
 Check that the version of `libnvinfer11` meets the minimum above.
 
-### Native Windows
+#### Native Windows
 
-Install the latest [Microsoft Visual C++ v14 Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170)
-for x64. Download the [NVIDIA TensorRT ZIP for Windows x64](https://docs.nvidia.com/deeplearning/tensorrt/latest/installing-tensorrt/install-zip.html)
+Download the [NVIDIA TensorRT ZIP for Windows x64](https://docs.nvidia.com/deeplearning/tensorrt/latest/installing-tensorrt/install-zip.html)
 for CUDA 13 and extract the entire archive. Keep `nvinfer_11.dll` and the
 matching `nvinfer_builder_resource*_11.dll` files together in the extracted
 `bin` directory. In PowerShell, add that directory to `PATH` before starting
@@ -48,24 +79,18 @@ Python. Replace the path below with the full path to your `bin` directory:
 $env:PATH = "C:\TensorRT-11.2.1.2\bin;$env:PATH"
 ```
 
-### Install the Python package
-
-On either platform, run the following in the same shell:
-
-```console
-pip install listenflow-fastest-whisper
-```
+### Runtime dependencies
 
 The package installs listenflow core (`listenflow>=0.24.0`) and tensoracle
-(`tensoracle>=3.3.2`) from PyPI. The tensoracle lower bound tracks the version
+(`tensoracle>=3.7.1`) from PyPI. The tensoracle lower bound tracks the version
 used for the native build and GPU verification. If an upstream minor release
 breaks compatibility, its error signals that this package needs an update.
-The native inference library loads the common and TensorRT adapter shared
-libraries from the tensoracle wheel. On Linux the host loader supplies
+Each backend loads the common library and its own adapter from the tensoracle
+wheel. For NVIDIA inference on Linux, the host loader supplies
 `libnvinfer.so.11`.
 
-On Windows, the engine imports `tensoracle.tensorrt` before loading its native
-extension. Tensoracle first looks for `nvinfer_11.dll` in the default DLL search
+For NVIDIA inference on Windows, the engine imports `tensoracle.tensorrt`
+before loading its native extension. Tensoracle first looks for `nvinfer_11.dll` in the default DLL search
 directories, including those registered with `os.add_dll_directory()`. If that
 load fails, it tries the standard Windows search, including `PATH`. Only if both
 loads fail does it try the optional `tensorrt_libs` package. Tensoracle then
@@ -77,8 +102,8 @@ To check the path and version of the selected runtime, run:
 python -c "import tensoracle.tensorrt as trt; print(trt.tensorrt_runtime())"
 ```
 
-The wheel contains the inference C ABI library and its nanobind extension.
-The inference library embeds the fp16 decoder's fc1 plugin and its sm86, sm89,
+Each backend has its own C ABI library and nanobind extension.
+The TensorRT library embeds the fp16 decoder's fc1 plugin and its sm86, sm89,
 and sm120 cubins. Runtime installation needs no C++ headers, Triton, or producer
 tools.
 
@@ -136,14 +161,70 @@ errors, and TensorRT engine reuse.
 ## Engine contract
 
 `FastestWhisperEngine` is the listenflow-facing entry point. Construct it with an
-`OfflineModelDirectorySource`, a required precision (`fp32`, `fp16`, or `fp8`), a required
-CUDA device number, and a required language argument: a supported language code
+`OfflineModelDirectorySource`, a required precision (`fp32`, `fp16`, or `fp8`), an optional
+inference device, and a required language argument: a supported language code
 such as `en`, `ja`, or `yue`, a list such as `["ja", "en"]` to detect only among
 those languages, or `None` for automatic detection among all large-v3 languages.
 An optional `initial_prompt` supplies text hints for recognition. It accepts 16 kHz mono
 PCM in s16le by default or little-endian f32 when `input_format=EngineInputFormat.PCM_F32`.
-`boundary_settings` defaults to `UtteranceBoundarySettings()`. The async
-`prepare()` checks CUDA, TensorRT, the device number, and GPU generation, loads or
+`boundary_settings` defaults to `UtteranceBoundarySettings()`.
+
+### Choose the inference device
+
+Set `device` and `precision` together when constructing the engine. The default
+device is `"cuda"`. For GPUs, `engine.device` includes the index, which defaults to zero.
+For example, `device=1` and `device="cuda:1"` both select the second NVIDIA GPU.
+
+| Device | Host | Precision |
+| --- | --- | --- |
+| `"cuda"`, `"cuda:N"` or integer `N` | Linux or native Windows x86_64 | fp32, fp16, fp8 |
+| `"cpu"` | Linux or native Windows x86_64 | fp32 |
+| `"intel-gpu"` or `"intel-gpu:N"` | Native Windows x86_64 | fp32, fp16 |
+| `"intel-npu"` | Native Windows x86_64 | fp16 |
+
+For CPU inference, `cpu_threads` accepts a positive integer to cap the thread count.
+The default (`None`) leaves the limit to the runtime. Other devices reject a thread cap.
+For example, use `device="cpu", precision="fp32", cpu_threads=4`.
+
+At a positive temperature the engine samples `best_of` candidates, five by default.
+The CPU advances all candidates in a single decoder inference per step. Intel GPUs
+and Intel NPUs advance one candidate at a time. The default quality checks can
+also retry correct text in scripts that use several bytes per
+character, such as Thai, because its compression ratio can exceed 2.4. Pass
+`temperature=0.0` to decode each utterance once, or a smaller `best_of` to shorten
+each retry. The table of decoding arguments below lists the defaults.
+
+`prepare()` loads only the selected runtime. If it is unavailable, the engine raises
+`EnvironmentUnavailableError` with installation instructions. For CPU and Intel devices
+the installation command is `pip install "listenflow-fastest-whisper[openvino]"`.
+The engine never switches devices automatically. To use two devices in one
+process, construct one engine per device.
+
+The standalone transcription functions always use NVIDIA GPU 0.
+
+### CPU speed and memory
+
+We timed the engine with `device="cpu", precision="fp32", cpu_threads=8` on eight
+cores of an AMD Ryzen Threadripper PRO 3995WX under native Windows 11, with
+Python 3.12 and OpenVINO 2026.5.1. The recording is 11.7 seconds of English speech.
+
+| Measurement | Result |
+| --- | --- |
+| `prepare()` without a saved model | 34.9 seconds (one run) |
+| `prepare()` with a saved model | 17.0–18.2 seconds (two runs) |
+| Transcription without retries | 10.8 seconds (median of 18; range 10.4–11.9) |
+| Peak committed host memory without a saved model | 11.9 GB (one run) |
+| Peak committed host memory with a saved model | 8.7 GB (two runs) |
+
+The first `prepare()` compiles and saves the model. Later runs load it. These runs
+used the default settings, and each started in a fresh process. In a separate
+test, forcing one retry with five candidates raised the transcription time of the
+same recording to 21.0–22.9 seconds (three runs). Speed depends on the CPU and on
+other work running on the host.
+
+### NVIDIA preparation
+
+On NVIDIA GPUs, `prepare()` checks CUDA, TensorRT, the device number, and GPU generation, loads or
 builds the mel, encoder, and decoder TensorRT engines, and runs a trial inference.
 When no TensorRT runtime can be loaded, it raises `EnvironmentUnavailableError` with
 installation instructions and the supported version range.
@@ -284,10 +365,16 @@ peaks of committed host memory:
 | fp8 | 10.6 GB | 5.5 GB |
 | fp32 | 21.2 GB | 15.4 GB |
 
-The default temperature retries need more. A separate fp32 run with the default
-settings built the sampling decoder, with the other engines already saved, and
-then transcribed speech. It reached 25.7 GB of committed host memory, and total
-memory use on the GPU reached 18.3 GB.
+Temperature retries, which the default settings enable, need more memory because
+they add a sampling decoder. These single runs used the same GPU model and
+transcribed speech after preparation:
+
+- fp16 with `temperature=(0.0, 0.2, 0.4)` and no saved engines: the application
+  and its engine process together reached 14.1 GB of committed host memory, and
+  total memory use on the GPU reached 7.0 GB.
+- fp32 with the default settings and all engines except the sampling decoder
+  already saved: 25.7 GB of committed host memory, and 18.3 GB of total memory
+  use on the GPU.
 
 If memory runs out during a build, free enough memory and prepare the engine
 again. An incomplete engine file is rebuilt automatically.
@@ -347,7 +434,9 @@ A window without visible text or records produces no `Final`.
 
 ## Accuracy by language
 
-The following measurements use the FLEURS test split at dataset revision
+### NVIDIA GPUs
+
+The fp16 and fp8 comparisons use the FLEURS test split at dataset revision
 `70bb2e84b976b7e960aa89f1c648e09c59f894dd` and `openai/whisper-large-v3` at
 checkpoint revision `06f233fe06e710322aca913c1bc4249a0d71fce1`, on an NVIDIA
 RTX PRO 4000 Blackwell (sm120, 24 GB). All 6,085 test utterances across these
@@ -367,7 +456,7 @@ CER counts characters; WER counts words. Text uses the official Whisper
 languages; CER also removes whitespace after normalization. Deltas are percentage
 points relative to fp32 on the same subset, calculated before rounding.
 
-### fp16 compared with fp32
+#### fp16 compared with fp32
 
 | Language | Unit | Utterances | fp32 | fp16 | Delta (points) |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -384,7 +473,7 @@ points relative to fp32 on the same subset, calculated before rounding.
 Each language stays within the fp16 limit of fp32 plus 0.05 percentage points
 on these matched subsets.
 
-### fp8 compared with fp32
+#### fp8 compared with fp32
 
 | Language | Unit | Utterances | fp32 | fp8 | Delta (points) |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -402,6 +491,23 @@ FP8 rates are reported without a pass/fail threshold. The shipped activation
 scales were calibrated on English speech and on FLEURS validation speech in the
 nine languages above; the test split measured here was not used for calibration.
 FP8 stays within 0.3 percentage points of fp32 for every listed language.
+
+### CPU compared with the official implementation
+
+We compared CPU fp32 with the official openai-whisper 20250625, which ran the
+official large-v3 checkpoint in fp32 on the CPU. Both transcribed the same 200
+utterances per language from the FLEURS test split above, with an explicit
+language, the default decoding settings, and a fixed seed per utterance. Neither
+retried any of these utterances at a higher temperature.
+
+| Language | Unit | Utterances | openai-whisper fp32 | CPU fp32 |
+| --- | --- | ---: | ---: | ---: |
+| English (`en`) | WER | 200 | 4.435% | 4.435% |
+| Japanese (`ja`) | CER | 200 | 4.770% | 4.770% |
+
+The text was identical for all 400 utterances, apart from the space that
+openai-whisper puts before English text. CPU accuracy has been measured for
+English and Japanese only.
 
 ## Versioning
 
