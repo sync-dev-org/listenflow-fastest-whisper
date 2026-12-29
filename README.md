@@ -82,7 +82,7 @@ $env:PATH = "C:\TensorRT-11.2.1.2\bin;$env:PATH"
 ### Runtime dependencies
 
 The package installs listenflow core (`listenflow>=0.24.0`) and tensoracle
-(`tensoracle>=3.7.1`) from PyPI. The tensoracle lower bound tracks the version
+(`tensoracle>=3.8.0`) from PyPI. The tensoracle lower bound tracks the version
 used for the native build and GPU verification. If an upstream minor release
 breaks compatibility, its error signals that this package needs an update.
 Each backend loads the common library and its own adapter from the tensoracle
@@ -161,7 +161,7 @@ errors, and TensorRT engine reuse.
 ## Engine contract
 
 `FastestWhisperEngine` is the listenflow-facing entry point. Construct it with an
-`OfflineModelDirectorySource`, a required precision (`fp32`, `fp16`, or `fp8`), an optional
+`OfflineModelDirectorySource`, a required precision (`fp32`, `fp16`, `fp8`, or `int8`), an optional
 inference device, and a required language argument: a supported language code
 such as `en`, `ja`, or `yue`, a list such as `["ja", "en"]` to detect only among
 those languages, or `None` for automatic detection among all large-v3 languages.
@@ -178,13 +178,17 @@ For example, `device=1` and `device="cuda:1"` both select the second NVIDIA GPU.
 | Device | Host | Precision |
 | --- | --- | --- |
 | `"cuda"`, `"cuda:N"` or integer `N` | Linux or native Windows x86_64 | fp32, fp16, fp8 |
-| `"cpu"` | Linux or native Windows x86_64 | fp32 |
-| `"intel-gpu"` or `"intel-gpu:N"` | Native Windows x86_64 | fp32, fp16 |
+| `"cpu"` | Linux or native Windows x86_64 | fp32, int8 |
+| `"intel-gpu"` or `"intel-gpu:N"` | Native Windows x86_64 | fp32, fp16, int8 |
 | `"intel-npu"` | Native Windows x86_64 | fp16 |
 
 For CPU inference, `cpu_threads` accepts a positive integer to cap the thread count.
 The default (`None`) leaves the limit to the runtime. Other devices reject a thread cap.
 For example, use `device="cpu", precision="fp32", cpu_threads=4`.
+
+`int8` stores the linear-layer weights as 8-bit integers, compressed from the same
+checkpoint when the model opens. See [int8 speed and memory](#int8-speed-and-memory)
+and [accuracy](#int8-on-cpu-and-intel-gpu).
 
 At a positive temperature the engine samples `best_of` candidates, five by default.
 The CPU advances all candidates in a single decoder inference per step. Intel GPUs
@@ -221,6 +225,46 @@ used the default settings, and each started in a fresh process. In a separate
 test, forcing one retry with five candidates raised the transcription time of the
 same recording to 21.0–22.9 seconds (three runs). Speed depends on the CPU and on
 other work running on the host.
+
+### Short utterances on Intel devices
+
+We timed the engine on one PC with an Intel Core Ultra 5 235 under native Windows
+11, with no other workload, using Python 3.12 and OpenVINO 2026.5.1. The clips are
+English speech. Each value is the median time from passing an utterance to receiving
+its text, with a loaded model and `language="en"`.
+
+| Clip length | Intel GPU (integrated), fp16 | Intel NPU, fp16 | CPU, fp32, `cpu_threads=4` |
+| ---: | ---: | ---: | ---: |
+| 0.9 seconds | 2.4 seconds | 2.0 seconds | 6.2 seconds |
+| 1.9 seconds | 2.6 seconds | 2.2 seconds | 6.6 seconds |
+| 3.9 seconds | 2.9 seconds | 2.5 seconds | 7.0 seconds |
+| 8.3 seconds | 3.9 seconds | 3.6 seconds | 8.6 seconds |
+
+The medians cover 20 runs per clip on the GPU and NPU, and 12 on the CPU. Every
+utterance takes at least the encoder time, which does not depend on its length: 2.0
+seconds on the GPU, 1.4 seconds on the NPU and 5.4–5.5 seconds on the CPU. The
+encoder always processes a 30-second window. Peak committed host memory, including
+`prepare()` with a saved model, was 6.2 GB on the GPU, 5.3 GB on the NPU and
+11.6 GB on the CPU.
+
+### int8 speed and memory
+
+We timed one 11.7-second English recording on the Core Ultra 5 235 PC above, with no
+other workload. CPU runs used `cpu_threads=4`. Each time is the median of five
+utterances after the first, with a loaded model.
+
+| Device | Precision | Transcription | Peak resident memory | Saved model | `prepare()` without / with a saved model |
+| --- | --- | ---: | ---: | ---: | ---: |
+| CPU | fp32 | 9.99 seconds | 16.5 GB | 6.31 GB | 24.6 / 10.9 seconds |
+| CPU | int8 | 5.10 seconds | 7.0 GB | 1.91 GB | 28.5 / 14.2 seconds |
+| Intel GPU (integrated) | fp16 | 4.08 seconds | 11.4 GB | 3.23 GB | 47.2 / 8.5 seconds |
+| Intel GPU (integrated) | int8 | 3.72 seconds | 8.1 GB | 1.77 GB | 34.4 / 14.6 seconds |
+
+On the CPU, int8 also quantizes the activations while it runs. The gain depends on the
+processor's integer dot-product (VNNI) instructions; a CPU without them saves memory
+but gains little speed. Loading a saved int8 model takes longer than loading a
+floating-point one because the weights are compressed again. Resident memory includes
+the mapped model files, so it is not comparable with the committed memory above.
 
 ### NVIDIA preparation
 
@@ -506,8 +550,36 @@ retried any of these utterances at a higher temperature.
 | Japanese (`ja`) | CER | 200 | 4.770% | 4.770% |
 
 The text was identical for all 400 utterances, apart from the space that
-openai-whisper puts before English text. CPU accuracy has been measured for
-English and Japanese only.
+openai-whisper puts before English text.
+
+### Intel devices
+
+The same 400 utterances were transcribed on the integrated GPU and the NPU of an
+Intel Core Ultra 5 235 with the same settings. The fp32 baseline is
+openai-whisper, and the fp16 baseline is CPU fp32. Both baselines have the same
+error rates, shown below as fp32. No utterance was retried at a higher temperature.
+
+| Language | Unit | Utterances | fp32 | Intel GPU fp32 | Intel GPU fp16 | Intel NPU fp16 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| English (`en`) | WER | 200 | 4.435% | 4.435% | 4.389% | 4.389% |
+| Japanese (`ja`) | CER | 200 | 4.770% | 4.770% | 4.741% | 4.799% |
+
+### int8 on CPU and Intel GPU
+
+The same 400 utterances were transcribed with int8 and compared with CPU fp32. The CPU
+run used an AMD Ryzen Threadripper PRO 7955WX, and the GPU run the integrated GPU of an
+Intel Core Ultra 5 235. No utterance was retried at a higher temperature.
+
+| Language | Unit | Utterances | CPU fp32 | CPU int8 | Intel GPU int8 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| English (`en`) | WER | 200 | 4.435% | 4.458% | 4.435% |
+| Japanese (`ja`) | CER | 200 | 4.770% | 4.751% | 4.713% |
+
+### Languages not yet verified on CPU and Intel devices
+
+On the CPU and Intel devices, every language of large-v3 is supported, but
+accuracy is verified for English and Japanese only. All other languages are
+supported and not verified.
 
 ## Versioning
 
