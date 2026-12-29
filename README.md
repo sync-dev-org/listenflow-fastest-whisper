@@ -82,7 +82,7 @@ $env:PATH = "C:\TensorRT-11.2.1.2\bin;$env:PATH"
 ### Runtime dependencies
 
 The package installs listenflow core (`listenflow>=0.24.0`) and tensoracle
-(`tensoracle>=3.8.0`) from PyPI. The tensoracle lower bound tracks the version
+(`tensoracle>=3.9.0`) from PyPI. The tensoracle lower bound tracks the version
 used for the native build and GPU verification. If an upstream minor release
 breaks compatibility, its error signals that this package needs an update.
 Each backend loads the common library and its own adapter from the tensoracle
@@ -437,7 +437,9 @@ Tensoracle stores the mel, encoder, and decoder engines under
 `$XDG_CACHE_HOME/tensoracle/v3/`, or `~/.cache/tensoracle/v3/` when
 `XDG_CACHE_HOME` is unset. The constructor has no cache
 path argument. When a saved engine is corrupt or its build conditions no longer
-match, `prepare()` automatically rebuilds that engine and continues. There is no
+match, `prepare()` automatically rebuilds that engine and continues. Upgrading this
+package keeps the saved engines unless the new version changes something they are
+built from, such as a model graph or the fp16 decoder's kernels. There is no
 caller setting for rebuilding engines. If rebuilding fails or the rebuilt engine
 cannot be opened, `prepare()` raises `EnvironmentUnavailableError` and preserves the
 underlying error in `__cause__`.
