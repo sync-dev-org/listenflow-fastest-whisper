@@ -214,16 +214,16 @@ Python 3.12 and OpenVINO 2026.5.1. The recording is 11.7 seconds of English spee
 
 | Measurement | Result |
 | --- | --- |
-| `prepare()` without a saved model | 34.9 seconds (one run) |
-| `prepare()` with a saved model | 17.0–18.2 seconds (two runs) |
-| Transcription without retries | 10.8 seconds (median of 18; range 10.4–11.9) |
-| Peak committed host memory without a saved model | 11.9 GB (one run) |
-| Peak committed host memory with a saved model | 8.7 GB (two runs) |
+| `prepare()` without a saved model | 21.6 seconds (one run) |
+| `prepare()` with a saved model | 10.7 seconds (two runs) |
+| Transcription without retries | 10.0 seconds (median of 18; range 9.8–10.1) |
+| Peak committed host memory without a saved model | 9.9 GB (one run) |
+| Peak committed host memory with a saved model | 8.6 GB (two runs) |
 
 The first `prepare()` compiles and saves the model. Later runs load it. These runs
 used the default settings, and each started in a fresh process. In a separate
 test, forcing one retry with five candidates raised the transcription time of the
-same recording to 21.0–22.9 seconds (three runs). Speed depends on the CPU and on
+same recording to 19.9–20.3 seconds (three runs). Speed depends on the CPU and on
 other work running on the host.
 
 ### Short utterances on Intel devices
@@ -235,17 +235,34 @@ its text, with a loaded model and `language="en"`.
 
 | Clip length | Intel GPU (integrated), fp16 | Intel NPU, fp16 | CPU, fp32, `cpu_threads=4` |
 | ---: | ---: | ---: | ---: |
-| 0.9 seconds | 2.4 seconds | 2.0 seconds | 6.2 seconds |
-| 1.9 seconds | 2.6 seconds | 2.2 seconds | 6.6 seconds |
-| 3.9 seconds | 2.9 seconds | 2.5 seconds | 7.0 seconds |
-| 8.3 seconds | 3.9 seconds | 3.6 seconds | 8.6 seconds |
+| 0.9 seconds | 0.7 seconds | 0.8 seconds | 1.6 seconds |
+| 1.9 seconds | 0.9 seconds | 1.1 seconds | 1.9 seconds |
+| 3.9 seconds | 1.1 seconds | 1.4 seconds | 2.2 seconds |
+| 8.3 seconds | 3.5 seconds | 3.7 seconds | 8.5 seconds |
 
-The medians cover 20 runs per clip on the GPU and NPU, and 12 on the CPU. Every
-utterance takes at least the encoder time, which does not depend on its length: 2.0
-seconds on the GPU, 1.4 seconds on the NPU and 5.4–5.5 seconds on the CPU. The
-encoder always processes a 30-second window. Peak committed host memory, including
-`prepare()` with a saved model, was 6.2 GB on the GPU, 5.3 GB on the NPU and
-11.6 GB on the CPU.
+The same clips with a 31-token `initial_prompt`:
+
+| Clip length | Intel GPU (integrated), fp16 | Intel NPU, fp16 | CPU, fp32, `cpu_threads=4` |
+| ---: | ---: | ---: | ---: |
+| 0.9 seconds | 0.7 seconds | 0.9 seconds | 1.7 seconds |
+| 1.9 seconds | 0.9 seconds | 1.2 seconds | 2.0 seconds |
+| 3.9 seconds | 1.1 seconds | 1.5 seconds | 2.3 seconds |
+| 8.3 seconds | 3.5 seconds | 3.8 seconds | 8.6 seconds |
+
+The medians cover 8 runs per clip on the GPU and NPU, and 4 on the CPU. For
+utterances of up to 4.9 seconds the encoder computes the first five seconds of its
+30-second window in full and one in ten positions of the silent remainder, which
+takes 0.5 seconds on the GPU, 0.4 on the NPU and 1.3 on the CPU. Longer utterances use
+the whole window: 2.0, 1.4 and 5.6 seconds. Peak committed host memory, including
+`prepare()` without a saved model, was 10.6 GB on the GPU, 9.3 GB on the NPU and
+9.5 GB on the CPU.
+
+The shortened window left the error rate unchanged within measurement noise. In the
+official implementation with the same computation, at temperature 0, the difference
+was -0.03 percentage points of WER over 1,079 English recordings (LibriSpeech
+dev-clean) and +0.04 points of CER over 1,200 Japanese recordings (Common Voice 17),
+all shorter than 4.9 seconds. Shifting the audio by 10 ms changed the rates by +0.04
+and -0.04 points.
 
 ### int8 speed and memory
 
@@ -255,10 +272,10 @@ utterances after the first, with a loaded model.
 
 | Device | Precision | Transcription | Peak resident memory | Saved model | `prepare()` without / with a saved model |
 | --- | --- | ---: | ---: | ---: | ---: |
-| CPU | fp32 | 9.99 seconds | 16.5 GB | 6.31 GB | 24.6 / 10.9 seconds |
-| CPU | int8 | 5.10 seconds | 7.0 GB | 1.91 GB | 28.5 / 14.2 seconds |
-| Intel GPU (integrated) | fp16 | 4.08 seconds | 11.4 GB | 3.23 GB | 47.2 / 8.5 seconds |
-| Intel GPU (integrated) | int8 | 3.72 seconds | 8.1 GB | 1.77 GB | 34.4 / 14.6 seconds |
+| CPU | fp32 | 9.50 seconds | 13.7 GB | 6.31 GB | 20.5 / 8.4 seconds |
+| CPU | int8 | 4.94 seconds | 4.8 GB | 1.91 GB | 18.7 / 13.3 seconds |
+| Intel GPU (integrated) | fp16 | 3.98 seconds | 16.8 GB | 6.46 GB | 40.3 / 14.0 seconds |
+| Intel GPU (integrated) | int8 | 3.67 seconds | 10.9 GB | 3.54 GB | 46.8 / 27.0 seconds |
 
 On the CPU, int8 also quantizes the activations while it runs. The gain depends on the
 processor's integer dot-product (VNNI) instructions; a CPU without them saves memory
