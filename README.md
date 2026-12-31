@@ -30,6 +30,10 @@ pip install "listenflow-fastest-whisper[openvino]"
 The extra installs the OpenVINO runtime selected by `tensoracle[openvino]`.
 CPU inference needs no accelerator driver. On native Windows, install the
 Intel graphics driver for an Intel GPU or the Intel NPU driver for an NPU.
+On Meteor Lake and Arrow Lake processors, use NPU driver 2565 or later. The
+driver number is the last part of the version that Device Manager shows, such
+as 4778 in 32.0.100.4778. Models may fail to run on older drivers, because the
+engine compiles them with the compiler bundled in OpenVINO.
 These devices work independently of NVIDIA drivers and TensorRT. To use
 both backends in one environment, keep the extra and complete the NVIDIA
 setup below.
@@ -82,7 +86,7 @@ $env:PATH = "C:\TensorRT-11.2.1.2\bin;$env:PATH"
 ### Runtime dependencies
 
 The package installs listenflow core (`listenflow>=0.24.0`) and tensoracle
-(`tensoracle>=3.9.1`) from PyPI. The tensoracle lower bound tracks the version
+(`tensoracle>=3.10.0`) from PyPI. The tensoracle lower bound tracks the version
 used for the native build and GPU verification. If an upstream minor release
 breaks compatibility, its error signals that this package needs an update.
 Each backend loads the common library and its own adapter from the tensoracle
@@ -235,8 +239,8 @@ its text, with a loaded model and `language="en"`.
 
 | Clip length | Intel GPU (integrated), fp16 | Intel NPU, fp16 | CPU, fp32, `cpu_threads=4` |
 | ---: | ---: | ---: | ---: |
-| 0.9 seconds | 0.7 seconds | 0.8 seconds | 1.6 seconds |
-| 1.9 seconds | 0.9 seconds | 1.1 seconds | 1.9 seconds |
+| 0.9 seconds | 0.7 seconds | 0.7 seconds | 1.6 seconds |
+| 1.9 seconds | 0.9 seconds | 1.0 seconds | 1.9 seconds |
 | 3.9 seconds | 1.1 seconds | 1.4 seconds | 2.2 seconds |
 | 8.3 seconds | 3.5 seconds | 3.7 seconds | 8.5 seconds |
 
@@ -254,7 +258,7 @@ utterances of up to 4.9 seconds the encoder computes the first five seconds of i
 30-second window in full and one in ten positions of the silent remainder, which
 takes 0.5 seconds on the GPU, 0.4 on the NPU and 1.3 on the CPU. Longer utterances use
 the whole window: 2.0, 1.4 and 5.6 seconds. Peak committed host memory, including
-`prepare()` without a saved model, was 10.6 GB on the GPU, 9.3 GB on the NPU and
+`prepare()` without a saved model, was 10.6 GB on the GPU, 10.7 GB on the NPU and
 9.5 GB on the CPU.
 
 The shortened window left the error rate unchanged within measurement noise. In the
@@ -582,6 +586,17 @@ error rates, shown below as fp32. No utterance was retried at a higher temperatu
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | English (`en`) | WER | 200 | 4.435% | 4.435% | 4.389% | 4.389% |
 | Japanese (`ja`) | CER | 200 | 4.770% | 4.770% | 4.741% | 4.799% |
+
+The NPU column was measured with models compiled by the NPU driver. The package uses
+the compiler bundled in OpenVINO. With that compiler, the NPU was compared with CPU
+fp32 on 250 recordings:
+
+| Language | Source | Length | Unit | Recordings | CPU fp32 | Intel NPU fp16 |
+| --- | --- | --- | --- | ---: | ---: | ---: |
+| English (`en`) | LibriSpeech dev-clean | 1.6-4.9 seconds | WER | 100 | 2.000% | 2.000% |
+| English (`en`) | FLEURS | 6.1-13.1 seconds | WER | 25 | 4.699% | 4.699% |
+| Japanese (`ja`) | Common Voice 17 | 2.2-4.9 seconds | CER | 100 | 12.711% | 12.638% |
+| Japanese (`ja`) | FLEURS | 7.8-18.5 seconds | CER | 25 | 3.961% | 3.822% |
 
 ### int8 on CPU and Intel GPU
 
