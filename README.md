@@ -188,7 +188,9 @@ For example, `device=1` and `device="cuda:1"` both select the second NVIDIA GPU.
 
 For CPU inference, `cpu_threads` accepts a positive integer to cap the thread count.
 The default (`None`) leaves the limit to the runtime. Other devices reject a thread cap.
-For example, use `device="cpu", precision="fp32", cpu_threads=4`.
+For example, use `device="cpu", precision="fp32", cpu_threads=4`. With `cpu_threads=1`,
+`prepare()` opens the models one after another; otherwise it opens two at a time,
+which is usually faster but uses more memory while it compiles fp32 models for the first time.
 
 `int8` stores the linear-layer weights as 8-bit integers, compressed from the same
 checkpoint when the model opens. See [int8 speed and memory](#int8-speed-and-memory)
@@ -218,10 +220,10 @@ Python 3.12 and OpenVINO 2026.5.1. The recording is 11.7 seconds of English spee
 
 | Measurement | Result |
 | --- | --- |
-| `prepare()` without a saved model | 21.6 seconds (one run) |
-| `prepare()` with a saved model | 10.7 seconds (two runs) |
+| `prepare()` without a saved model | 17.8 seconds (two runs) |
+| `prepare()` with a saved model | 8.5 seconds (two runs) |
 | Transcription without retries | 10.0 seconds (median of 18; range 9.8–10.1) |
-| Peak committed host memory without a saved model | 9.9 GB (one run) |
+| Peak committed host memory without a saved model | 11.6 GB (two runs) |
 | Peak committed host memory with a saved model | 8.6 GB (two runs) |
 
 The first `prepare()` compiles and saves the model. Later runs load it. These runs
@@ -258,8 +260,8 @@ utterances of up to 4.9 seconds the encoder computes the first five seconds of i
 30-second window in full and one in ten positions of the silent remainder, which
 takes 0.5 seconds on the GPU, 0.4 on the NPU and 1.3 on the CPU. Longer utterances use
 the whole window: 2.0, 1.4 and 5.6 seconds. Peak committed host memory, including
-`prepare()` without a saved model, was 10.6 GB on the GPU, 10.7 GB on the NPU and
-9.5 GB on the CPU.
+`prepare()` without a saved model, was 10.6 GB on the GPU and 10.7 GB on the NPU. For
+the CPU, see [CPU speed and memory](#cpu-speed-and-memory).
 
 The shortened window left the error rate unchanged within measurement noise. In the
 official implementation with the same computation, at temperature 0, the difference
@@ -272,12 +274,13 @@ and -0.04 points.
 
 We timed one 11.7-second English recording on the Core Ultra 5 235 PC above, with no
 other workload. CPU runs used `cpu_threads=4`. Each time is the median of five
-utterances after the first, with a loaded model.
+utterances after the first, with a loaded model. The CPU `prepare()` times are the
+means of two runs.
 
 | Device | Precision | Transcription | Peak resident memory | Saved model | `prepare()` without / with a saved model |
 | --- | --- | ---: | ---: | ---: | ---: |
-| CPU | fp32 | 9.50 seconds | 13.7 GB | 6.31 GB | 20.5 / 8.4 seconds |
-| CPU | int8 | 4.94 seconds | 4.8 GB | 1.91 GB | 18.7 / 13.3 seconds |
+| CPU | fp32 | 9.50 seconds | 16.3 GB | 6.31 GB | 21.2 / 5.1 seconds |
+| CPU | int8 | 4.94 seconds | 4.8 GB | 1.91 GB | 12.3 / 8.1 seconds |
 | Intel GPU (integrated) | fp16 | 3.98 seconds | 16.8 GB | 6.46 GB | 40.3 / 14.0 seconds |
 | Intel GPU (integrated) | int8 | 3.67 seconds | 10.9 GB | 3.54 GB | 46.8 / 27.0 seconds |
 
