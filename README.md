@@ -187,7 +187,7 @@ For example, `device=1` and `device="cuda:1"` both select the second NVIDIA GPU.
 | `"intel-npu"` | Native Windows x86_64 | fp16 |
 
 For CPU inference, `cpu_threads` accepts a positive integer to cap the thread count.
-The default (`None`) leaves the limit to the runtime. Other devices reject a thread cap.
+The default (`None`) leaves the limit to the runtime. The CPU draft decoder also accepts this limit.
 For example, use `device="cpu", precision="fp32", cpu_threads=4`. With `cpu_threads=1`,
 `prepare()` opens the models one after another; otherwise it opens two at a time,
 which is usually faster but uses more memory while it compiles fp32 models for the first time.
@@ -195,6 +195,56 @@ which is usually faster but uses more memory while it compiles fp32 models for t
 `int8` stores the linear-layer weights as 8-bit integers, compressed from the same
 checkpoint when the model opens. See [int8 speed and memory](#int8-speed-and-memory)
 and [accuracy](#int8-on-cpu-and-intel-gpu).
+
+### Use a draft decoder on Intel NPU
+
+For utterances of up to 30 seconds on native Windows x86-64, a small decoder on the CPU can
+propose several tokens at once. The large-v3 decoder on the NPU checks the
+proposals in its 12-token window. It determines every output token and score.
+The two decoders use the same encoded audio. With or without a draft, NPU
+greedy decoding checks each token in the same row of a 12-token window.
+fp16 rounding on the NPU depends on that row, so both paths round alike and
+choose the same tokens. See [the measured times](#draft-decoder-on-intel-npu).
+
+```python
+from listenflow import OfflineModelDirectorySource
+from listenflow.fastest_whisper import FastestWhisperEngine
+
+engine = FastestWhisperEngine(
+    model_source=OfflineModelDirectorySource(directory_path=r"C:\models\whisper-large-v3"),
+    draft_model_source=OfflineModelDirectorySource(directory_path=r"C:\models\distil-large-v3.5"),
+    device="intel-npu",
+    precision="fp16",
+    cpu_threads=4,
+    language="en",
+    beam_size=1,
+    temperature=0.0,
+)
+```
+
+Place `config.json` and `model.safetensors` in the draft directory. The package
+exports their names as `DRAFT_CHECKPOINT_FILES`. The engine reads the decoder
+weights from one file and uses the main tokenizer. You can use a full checkpoint
+or keep just the `model.decoder.*` tensors. Examples include
+[distil-whisper/distil-large-v3.5](https://huggingface.co/distil-whisper/distil-large-v3.5) (English, MIT)
+and [kotoba-tech/kotoba-whisper-v2.0](https://huggingface.co/kotoba-tech/kotoba-whisper-v2.0) (Japanese, Apache-2.0).
+Choose a draft for the spoken language. A poor match can make decoding slower.
+
+The draft must share large-v3's token IDs, vocabulary size, hidden width,
+attention head count, feed-forward width and target position count. It must
+tie the output projection to the token embeddings. The layer count may differ.
+Check the token ID mapping when choosing a model. The two files cannot establish
+that mapping. `prepare()` reports missing files and incompatible dimensions.
+
+The CPU runs the draft with int8 linear weights and fp32 compute. `cpu_threads` limits
+its threads. Drafting applies only to greedy attempts at temperature zero.
+Sampling retries, beam search (`beam_size >= 2`) and timestamped decoding of
+utterances longer than 30 seconds follow the regular path. Leave
+`draft_model_source` at its default of `None` for ordinary decoding.
+Other devices reject a draft source, and an NPU without a draft rejects a
+CPU thread limit.
+
+### Sampling and retries
 
 At a positive temperature the engine samples `best_of` candidates, five by default.
 The CPU advances all candidates in a single decoder inference per step. Intel GPUs
@@ -269,6 +319,35 @@ was -0.03 percentage points of WER over 1,079 English recordings (LibriSpeech
 dev-clean) and +0.04 points of CER over 1,200 Japanese recordings (Common Voice 17),
 all shorter than 4.9 seconds. Shifting the audio by 10 ms changed the rates by +0.04
 and -0.04 points.
+
+### Draft decoder on Intel NPU
+
+We timed the same clips on the same PC in a separate run, with and without
+`distil-whisper/distil-large-v3.5` as the
+[draft decoder](#use-a-draft-decoder-on-intel-npu) and with `cpu_threads=4`. Each
+value is the median of four runs at temperature 0.
+
+| Clip length | No draft | Draft | No draft, 31-token `initial_prompt` | Draft, 31-token `initial_prompt` |
+| ---: | ---: | ---: | ---: | ---: |
+| 0.9 seconds | 0.76 seconds | 0.67 seconds | 0.91 seconds | 0.81 seconds |
+| 1.9 seconds | 1.05 seconds | 0.69 seconds | 1.19 seconds | 0.82 seconds |
+| 3.9 seconds | 1.40 seconds | 0.78 seconds | 1.53 seconds | 0.83 seconds |
+| 8.3 seconds | 3.66 seconds | 1.98 seconds | 3.80 seconds | 2.09 seconds |
+
+The draft left the text, the tokens and their average log probability unchanged on
+all 280 recordings we compared. The values are mean times per recording:
+
+| Language | Draft | Length | Recordings | No draft | Draft |
+| --- | --- | --- | ---: | ---: | ---: |
+| English (`en`) | distil-large-v3.5 | 1.6-4.9 seconds | 100 | 1.43 seconds | 0.80 seconds |
+| English (`en`), 31-token `initial_prompt` | distil-large-v3.5 | 1.6-4.8 seconds | 30 | 1.47 seconds | 0.92 seconds |
+| English (`en`) | distil-large-v3.5 | 6.1-13.1 seconds | 25 | 3.42 seconds | 2.04 seconds |
+| Japanese (`ja`) | kotoba-whisper-v2.0 | 2.2-4.9 seconds | 100 | 1.34 seconds | 0.74 seconds |
+| Japanese (`ja`) | kotoba-whisper-v2.0 | 7.8-18.5 seconds | 25 | 5.39 seconds | 2.43 seconds |
+
+With the large-v3 models saved, `prepare()` took 12 seconds the first time it built
+the draft. The process committed 5.3 GB after the run with a draft and 5.2 GB
+without one.
 
 ### int8 speed and memory
 
